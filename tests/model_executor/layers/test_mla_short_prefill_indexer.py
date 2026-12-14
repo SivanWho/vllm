@@ -472,6 +472,22 @@ def test_skipped_k_cache_insert_accepts_no_k(
     assert torch.all(topk_indices == -1)
 
 
+def test_deepseek_v32_packed_query_matches_bmm_cat() -> None:
+    # Match the split Q and interleaved K/V weight strides used by MLA.
+    rng = torch.Generator().manual_seed(0)
+
+    def sample(*shape: int) -> torch.Tensor:
+        return torch.randint(-1, 2, shape, generator=rng, dtype=torch.bfloat16)
+
+    q_nope = sample(129, 2, 192)[..., :128]
+    weight = sample(2, 256, 512)[:, :128]
+    rope = sample(129, 2, 64)
+    projected = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
+    packed = deepseek_v32_attention._project_and_pack_query(q_nope, weight, rope)
+    assert packed.is_contiguous()
+    torch.testing.assert_close(packed, torch.cat((projected, rope), -1), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("fp8_query", [False, True])
 @pytest.mark.parametrize("prepared_mha", [False, True])
 def test_deepseek_v32_dispatches_selected_mha(
