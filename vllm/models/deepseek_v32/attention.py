@@ -125,6 +125,17 @@ class DeepseekV32Indexer(nn.Module):
         fuse_indexer_wk_weights_proj(self)
 
 
+def _project_and_pack_query(
+    q_nope: torch.Tensor, weight: torch.Tensor, q_pe: torch.Tensor
+) -> torch.Tensor:
+    """Write the projection into the final query, leaving room for RoPE."""
+    rank = weight.size(-1)
+    query = q_nope.new_empty((*q_nope.shape[:2], rank + q_pe.size(-1)))
+    torch.bmm(q_nope.transpose(0, 1), weight, out=query[..., :rank].transpose(0, 1))
+    query[..., rank:].copy_(q_pe)
+    return query
+
+
 class DeepseekV32Attention(MLAAttention):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
@@ -253,6 +264,13 @@ class DeepseekV32Attention(MLAAttention):
 
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
         self._fp8_query = fp8_attention and self.impl.supports_quant_query_input
+        self._pack_bf16_query = (
+            self.attn_backend.get_name() == "FLASHINFER_MLA_SPARSE_SM120"
+            and not self._fp8_query
+            and not self.use_pcp
+            and not self.use_shardq
+            and self.impl.dcp_world_size == 1
+        )
         self._fp8_kv_needs_view = fp8_attention and not self.kv_cache_dtype.endswith(
             "_ds_mla"
         )
@@ -491,7 +509,14 @@ class DeepseekV32Attention(MLAAttention):
             start = get_tp_group().rank_in_group * self.num_local_heads
             q = q[:, start : start + self.num_local_heads]
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        if prepare_mqa_query:
+        # Defer the projection until after RoPE for backends that need packed Q.
+        pack_query = (
+            self._pack_bf16_query
+            and prepare_mqa_query
+            and q_nope.dtype == torch.bfloat16
+            and num_tokens >= 128
+        )
+        if prepare_mqa_query and not pack_query:
             weight = self.W_UK_T_sp if sequence_parallel else self.W_UK_T
             ql_nope = torch.bmm(q_nope.transpose(0, 1), weight).transpose(0, 1)
         else:
@@ -529,7 +554,7 @@ class DeepseekV32Attention(MLAAttention):
             index_weights_out,
             kv_c_out,
             k_pe_out,
-            ql_nope,
+            None if pack_query else ql_nope,
             mqa_q,
             output,
             self.layer_name,
@@ -549,7 +574,7 @@ class DeepseekV32Attention(MLAAttention):
         index_weights_out: torch.Tensor | None,
         kv_c: torch.Tensor | None,
         k_pe: torch.Tensor | None,
-        ql_nope: torch.Tensor,
+        ql_nope: torch.Tensor | None,
         mqa_q: torch.Tensor,
         output: torch.Tensor,
         layer_name: str,
@@ -667,6 +692,10 @@ class DeepseekV32Attention(MLAAttention):
             mqa_q_arg: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = mqa_q[
                 :num_query_tokens
             ]
+        elif ql_nope is None:
+            mqa_q_arg = _project_and_pack_query(
+                q_nope[:num_query_tokens], self.W_UK_T, mqa_q[:num_query_tokens]
+            )
         else:
             mqa_q_arg = (ql_nope[:num_query_tokens], mqa_q[:num_query_tokens])
 
