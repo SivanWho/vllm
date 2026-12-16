@@ -1569,3 +1569,109 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.multi_modal_projector.linear_1.to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_molmo3_encoder_cudagraph(dist_init, tmp_path, monkeypatch):
+    """Replay reorders mixed crops, clears shared tails and respects pooling width."""
+    import json
+
+    import torch
+
+    import vllm.utils.gpu_sync_debug as gpu_sync_debug
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.molmo3 import Molmo3ForConditionalGeneration
+    from vllm.transformers_utils.processors.molmo3 import Molmo2ImageProcessor
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    dims = dict(
+        hidden_size=128,
+        intermediate_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=64,
+    )
+    config = dict(
+        architectures=["Molmo3ForConditionalGeneration"],
+        model_type="molmo3",
+        vision_config=dict(**dims, num_hidden_layers=2),
+        adapter_config=dict(**dims, vision_feature_layer=[0, 1], text_hidden_size=128),
+        text_config=dict(**dims, num_hidden_layers=1),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    cfg = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            dtype="bfloat16",
+            max_model_len=4096,
+            skip_tokenizer_init=True,
+            mm_encoder_attn_backend="TORCH_SDPA",
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[392, 1024],
+            encoder_cudagraph_max_vision_items_per_batch=2,
+        ),
+    )
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    with (
+        set_current_vllm_config(cfg),
+        set_default_torch_dtype(dtype),
+        torch.inference_mode(),
+    ):
+        torch.manual_seed(13)
+        model = initialize_model(cfg).to(device).eval()
+        assert isinstance(model, Molmo3ForConditionalGeneration)
+        for p in model.vision_backbone.parameters():
+            p.normal_(std=0.05)
+        manager = EncoderCudaGraphManager(
+            vllm_config=cfg, device=device, dtype=dtype, model=model
+        )
+        with graph_capture(device=device):
+            manager.capture(graph_pool=current_platform.graph_pool_handle())
+
+        monkeypatch.setattr(gpu_sync_debug, "_SYNC_CHECK_MODE", "error")
+        monkeypatch.setattr(gpu_sync_debug, "_sync_check_enabled", False)
+        gpu_sync_debug.enable_gpu_sync_check()
+        checked_replay = gpu_sync_debug.with_gpu_sync_check(manager.execute)
+
+        assert not manager.supports_batch("video", {})
+        processor = Molmo2ImageProcessor()
+        small = torch.randint(256, (3, 220, 220), dtype=torch.uint8)
+        wide = torch.randint(256, (3, 320, 600), dtype=torch.uint8)
+        for images, width, hit in [
+            ([small, wide], 2, True),
+            ([small], 2, True),
+            ([wide], 2, True),
+            ([wide, wide], 2, False),
+            ([small], 3, False),
+        ]:
+            data = processor(images, pooling_size=[width, width], return_tensors="pt")
+            data["image_patch_pos_ids"] = data.pop("image_position_ids")
+            for key in ("pixel_values", "image_patch_pos_ids", "image_token_pooling"):
+                data[key] = data[key].to(device)
+            expected = model.embed_multimodal(**data)
+            before = manager.graph_hits
+            execute = checked_replay if hit else manager.execute
+            actual = execute(dict(data))
+            assert manager.graph_hits - before == (len(images) if hit else 0)
+            assert expected is not None and len(expected) == len(actual) == len(images)
+            for out, ref in zip(actual, expected):
+                if hit:
+                    # Padding changes the GEMM dimensions in BF16.
+                    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+                    similarity = torch.nn.functional.cosine_similarity(
+                        out.float(), ref.float(), dim=-1
+                    )
+                    assert similarity.min() > 0.999
+                else:
+                    torch.testing.assert_close(out, ref, atol=0, rtol=0)
