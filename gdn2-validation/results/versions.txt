@@ -1,0 +1,2 @@
+Python 3.14.7
+vLLM native 0.35.0rc1.dev924+g2aed44e6b

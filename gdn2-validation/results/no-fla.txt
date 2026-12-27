@@ -1,0 +1,4 @@
+The environment check found no installed fla module.
+python -m pytest -q tests/kernels/mamba/test_gdn2.py tests/kernels/mamba/test_gather_scatter_states.py --tb=short --disable-warnings -rs
+SKIPPED [2] tests/kernels/mamba/test_gdn2.py:228: could not import 'fla.ops.gdn2.chunk_fwd': No module named 'fla'
+51 passed, 2 skipped in 28.85s

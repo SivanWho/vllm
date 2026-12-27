@@ -1,0 +1,42 @@
+{
+  "prefill_vs_fp64": {
+    "max_abs": 0.00018038887567306539,
+    "rms": 1.4003637938963336e-05,
+    "atol": 0.001
+  },
+  "state_vs_fp64": {
+    "max_abs": 1.634279964690677e-07,
+    "rms": 5.980860014085857e-09,
+    "atol": 1e-05
+  },
+  "prefill_vs_fused_recurrent_gdn2": {
+    "max_abs": 0.0,
+    "rms": 0.0,
+    "atol": 0.002
+  },
+  "state_vs_fused_recurrent_gdn2": {
+    "max_abs": 0.0,
+    "rms": 0.0,
+    "atol": 1e-05
+  },
+  "prefill_vs_chunk_gdn2": {
+    "max_abs": 0.00048828125,
+    "rms": 3.143456851340697e-05,
+    "atol": 0.002
+  },
+  "state_vs_chunk_gdn2": {
+    "max_abs": 0.0038361549377441406,
+    "rms": 0.00018515575282758618,
+    "atol": 0.02
+  },
+  "decode_vs_fp64": {
+    "max_abs": 0.00011856416804242875,
+    "rms": 1.3955151948786272e-05,
+    "atol": 0.001
+  },
+  "final_vs_fp64": {
+    "max_abs": 1.724244111933615e-07,
+    "rms": 1.0481546224487349e-08,
+    "atol": 1e-05
+  }
+}
